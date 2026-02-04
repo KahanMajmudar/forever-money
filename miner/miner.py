@@ -8,6 +8,7 @@ Uses rebalance-only protocol:
 Usage:
     python -m miner.miner --wallet.name <wallet_name> --wallet.hotkey <hotkey_name>
 """
+
 import logging
 import argparse
 import time
@@ -49,6 +50,8 @@ class SN98Miner:
         self.wallet = wallet
         self.subtensor = subtensor
         self.config = config
+        self.last_rebalance_done_time = 0.0
+        self.rebalance_interval = 24 * 60 * 60  # every 24hrs
 
         logger.info(f"Starting SN98 Miner v{MINER_VERSION}")
         logger.info(f"Wallet: {wallet.hotkey.ss58_address}")
@@ -70,21 +73,83 @@ class SN98Miner:
         """
         Handle RebalanceQuery synapse from validators.
 
-        The validator is running a backtest simulation and asking:
-        "At this block, with these positions, should I rebalance?"
-
-        Miners can:
-        1. Refuse the job entirely (accepted=False)
-        2. Keep current positions (new_positions=current_positions)
-        3. Rebalance to new positions (new_positions=[...])
-
-        Args:
-            synapse: RebalanceQuery synapse with simulation state
-
-        Returns:
-            RebalanceQuery synapse with response populated
+        Simple Passive Rebalance based on https://medium.com/charmfinance/introducing-alpha-vaults-an-lp-strategy-for-uniswap-v3-ebf500b67796
         """
-        pass
+
+        # Assuming all relevant data is present in the rebalance query request
+        token0_amt = synapse.inventory_remaining.amount0
+        token1_amt = synapse.inventory_remaining.amount1
+
+        # price of amount 0/amount 1 (1 eth and X usdc)
+        current_price = synapse.current_price
+
+        # Same as the article
+        B = 50
+        R = 20
+
+        # Create base order
+        base_order_range = [current_price - B, current_price + B]
+
+        # min(1 ETH, 160USDC / 150USDC) -> min(1 ETH, 1.067 USDC) -> 1 ETH
+        allocated_token0_amt = min(token0_amt, token1_amt / current_price)
+        # 1 ETH * 150 -> 150 USDC
+        allocated_token1_amt = allocated_token0_amt * current_price
+
+        # calc leftovers for rebalance responses
+        leftover_amount0 = token0_amt - allocated_token0_amt
+        leftover_amount1 = token1_amt - allocated_token1_amt
+
+        # create the sample response with base order positions
+        response = {
+            "strategy": {
+                "positions": [
+                    {
+                        "tickLower": base_order_range[0],
+                        "tickUpper": base_order_range[1],
+                        "allocation0": allocated_token0_amt,
+                        "allocation1": allocated_token1_amt,
+                        "confidence": 1.00,
+                    },
+                ],
+                "rebalance_rule": {
+                    "trigger": "price_outside_range",
+                    # base chain creates blocks every 2sec
+                    # rebalance happens every 24hrs
+                    "cooldown_blocks": 43200,
+                },
+            },
+            "miner_metadata": {
+                "version": "1.0.0",
+                "model_info": "simple-passive-rebalance",
+            },
+        }
+
+        if leftover_amount0 > 0:
+            response["strategy"]["positions"].append(
+                {
+                    "tickLower": current_price,
+                    "tickUpper": current_price + R,
+                    "allocation0": leftover_amount0,
+                    "allocation1": leftover_amount1,
+                    "confidence": 1.00,
+                }
+            )
+            self.last_rebalance_done_time = time.time()
+
+        if leftover_amount1 > 0:
+            # [150 - 20, 150]
+            response["strategy"]["positions"].append(
+                {
+                    "tickLower": current_price - R,
+                    "tickUpper": current_price,
+                    "allocation0": leftover_amount0,
+                    "allocation1": leftover_amount1,
+                    "confidence": 1.00,
+                }
+            )
+            self.last_rebalance_done_time = time.time()
+
+        return response
 
     def _should_accept_job(self, synapse: RebalanceQuery) -> Tuple[bool, Optional[str]]:
         """
@@ -98,21 +163,11 @@ class SN98Miner:
         Returns:
             Tuple of (should_accept, refusal_reason)
         """
-        # By default, accept all jobs
-        # You can implement custom filtering logic here:
-        #
-        # Example 1: Only work on specific pairs
-        # accepted_pairs = ['0x123...', '0x456...']
-        # if synapse.pair_address not in accepted_pairs:
-        #     return False, "Only working on whitelisted pairs"
-        #
-        # Example 2: Only work on evaluation rounds
-        # if synapse.round_type == 'live':
-        #     return False, "Not participating in live rounds yet"
-        #
-        # Example 3: Check rebalance frequency (avoid spam)
-        # if synapse.rebalances_so_far >= 10:
-        #     return False, "Max rebalances reached"
+
+        now = time.time()
+        # Don't rebalance if time not reached
+        if self.rebalance_interval > now - self.last_rebalance_done_time:
+            return False, "Rebalance interval not reached"
 
         return True, None
 
@@ -215,14 +270,14 @@ def get_config():
 
     # Override with CLI args or environment variables
     # Priority: CLI args > env vars > defaults
-    if hasattr(config, 'subtensor') and hasattr(config, 'subtensor.network'):
+    if hasattr(config, "subtensor") and hasattr(config, "subtensor.network"):
         # CLI arg provided
         pass
     elif SUBTENSOR_NETWORK:
         # Use env var
         config.subtensor.network = SUBTENSOR_NETWORK
 
-    if hasattr(config, 'netuid') and config.netuid is not None:
+    if hasattr(config, "netuid") and config.netuid is not None:
         # CLI arg provided
         pass
     elif NETUID:
@@ -263,6 +318,7 @@ def main():
 
     # Run miner (synchronous Bittensor serving)
     miner.run()
+
 
 if __name__ == "__main__":
     main()
